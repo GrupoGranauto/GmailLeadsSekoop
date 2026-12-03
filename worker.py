@@ -13,6 +13,7 @@ from email.header import decode_header
 from datetime import datetime, timedelta, timezone
 from google.oauth2.service_account import Credentials
 from dotenv import load_dotenv
+from control_avisos import leer_control, normalizar_telefono
 
 # Cargar variables de entorno desde archivo .env local si existe
 load_dotenv()
@@ -41,12 +42,9 @@ WHATSAPP_ACCESS_TOKEN    = os.getenv("META_ACCESS_TOKEN")
 WHATSAPP_PHONE_NUMBER_ID = os.getenv("META_PHONE_NUMBER_ID")
 WHATSAPP_TEMPLATE_NAME   = os.getenv("WHATSAPP_TEMPLATE_NAME", "dealeron_lead_notification")
 
-# Receptores de notificaciones de WhatsApp (se pueden separar por comas en la variable)
-recipients_env = os.getenv("WHATSAPP_RECIPIENTS")
-if recipients_env:
-    WHATSAPP_RECIPIENTS = [num.strip() for num in recipients_env.split(",") if num.strip()]
-else:
-    WHATSAPP_RECIPIENTS = []
+# Destinatarios del aviso interno y encendido/apagado de los WhatsApp: pestaña
+# "Avisos" del Sheet Leads-Kommo-Seekop (ver control_avisos.py). La variable
+# WHATSAPP_RECIPIENTS solo se usa si esa pestaña no tiene tabla de destinatarios.
 
 OUTPUT_CSV = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dealeron_leads.csv")
 
@@ -161,21 +159,20 @@ def build_imap_date_range(first_run=True):
     before_str = (today + timedelta(days=1)).strftime("%d-%b-%Y")
     return since_str, before_str
 
-def get_sheet():
+def google_creds():
     scopes = [
         "https://www.googleapis.com/auth/spreadsheets",
         "https://www.googleapis.com/auth/drive",
     ]
     creds_json = os.getenv("GOOGLE_CREDENTIALS_JSON")
     if creds_json:
-        creds = Credentials.from_service_account_info(json.loads(creds_json), scopes=scopes)
-    else:
-        if os.path.exists(CREDS_PATH):
-            creds = Credentials.from_service_account_file(CREDS_PATH, scopes=scopes)
-        else:
-            raise FileNotFoundError("No se encontraron credenciales de Google (ni en GOOGLE_CREDENTIALS_JSON ni en ruta local).")
-            
-    client = gspread.authorize(creds)
+        return Credentials.from_service_account_info(json.loads(creds_json), scopes=scopes)
+    if os.path.exists(CREDS_PATH):
+        return Credentials.from_service_account_file(CREDS_PATH, scopes=scopes)
+    raise FileNotFoundError("No se encontraron credenciales de Google (ni en GOOGLE_CREDENTIALS_JSON ni en ruta local).")
+
+def get_sheet():
+    client = gspread.authorize(google_creds())
     sh     = client.open_by_key(SPREADSHEET_ID)
     try:
         ws = sh.worksheet(SHEET_NAME)
@@ -197,8 +194,12 @@ def normalize_datetime(val):
         return f"{match.group(1)} {int(match.group(2)):02d}:{match.group(3)}:{match.group(4)}"
     return val
 
-def send_whatsapp_alerts(new_leads):
-    if not WHATSAPP_ACCESS_TOKEN or not WHATSAPP_PHONE_NUMBER_ID or not WHATSAPP_RECIPIENTS:
+def send_whatsapp_alerts(new_leads, destinatarios):
+    """destinatarios: lista de (nombre, telefono ya normalizado) de la pestaña Avisos."""
+    if not WHATSAPP_ACCESS_TOKEN or not WHATSAPP_PHONE_NUMBER_ID:
+        return
+    if not destinatarios:
+        print(Fore.YELLOW + "[WhatsApp] Sin destinatarios para el aviso interno (pestaña Avisos vacía).")
         return
     url = f"https://graph.facebook.com/v20.0/{WHATSAPP_PHONE_NUMBER_ID}/messages"
     headers = {
@@ -236,10 +237,7 @@ def send_whatsapp_alerts(new_leads):
                 ]
             }
         }
-        for recipient in WHATSAPP_RECIPIENTS:
-            num_clean = recipient.strip().replace("+", "").replace(" ", "")
-            if len(num_clean) == 10:
-                num_clean = f"52{num_clean}"
+        for _nombre_dest, num_clean in destinatarios:
             payload_to_send = payload.copy()
             payload_to_send["to"] = num_clean
             print(Fore.CYAN + f"[WhatsApp] Enviando alerta a {num_clean} para el lead {nombre_completo}...")
@@ -266,10 +264,11 @@ def send_whatsapp_to_clients(new_leads):
         telefono = lead.get("Telefono", "").strip()
         if not telefono or telefono.lower() == "no proporcionado":
             continue
-        num_clean = "".join(filter(str.isdigit, telefono))
-        if len(num_clean) == 10:
-            num_clean = f"52{num_clean}"
-            
+        num_clean = normalizar_telefono(telefono)
+        if not num_clean:
+            print(Fore.YELLOW + f"[WhatsApp Cliente] Teléfono inválido, no se envía: {telefono!r}")
+            continue
+
         nombre = lead.get("Nombre", "").strip() or "Cliente"
         marca = lead.get("MarcaInteres", "").strip() or "N/A"
         modelo = lead.get("ModeloInteres", "").strip() or "N/A"
@@ -344,8 +343,15 @@ def write_to_sheets(rows):
         range_name = f"A{next_row}"
         ws.update(range_name=range_name, values=data_rows, value_input_option="USER_ENTERED")
         print(Fore.GREEN + f"[{get_local_now().strftime('%Y-%m-%d %H:%M:%S')}] [Sheets] {len(data_rows)} registro(s) nuevo(s) agregado(s).")
-        send_whatsapp_alerts(new_leads)
-        send_whatsapp_to_clients(new_leads)
+        control = leer_control(google_creds())
+        if control["internos"]:
+            send_whatsapp_alerts(new_leads, control["destinatarios"])
+        else:
+            print(Fore.YELLOW + "[WhatsApp] Avisos internos apagados en la pestaña Avisos.")
+        if control["clientes"]:
+            send_whatsapp_to_clients(new_leads)
+        else:
+            print(Fore.YELLOW + "[WhatsApp Cliente] Mensaje a clientes apagado en la pestaña Avisos.")
     else:
         print(Fore.YELLOW + f"[{get_local_now().strftime('%Y-%m-%d %H:%M:%S')}] [Sheets] No hay registros nuevos para agregar (todos ya existen).")
 
@@ -463,7 +469,7 @@ def main():
                 
             sys.stdout.flush()
         except Exception as e:
-            print(Fore.RED + f"[EXCEPCIÓN] Error en ciclo continuo: {e}")
+            print(Fore.RED + f"[EXCEPCIÓN] Error en ciclo continuo: {type(e).__name__}: {e}")
             sys.stdout.flush()
             
         # Calcular los segundos restantes para alinearse con el segundo 00 del siguiente minuto
