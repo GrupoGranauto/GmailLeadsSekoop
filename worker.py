@@ -41,6 +41,7 @@ SHEET_NAME               = os.getenv("SHEET_NAME", "Sheet1")
 WHATSAPP_ACCESS_TOKEN    = os.getenv("META_ACCESS_TOKEN")
 WHATSAPP_PHONE_NUMBER_ID = os.getenv("META_PHONE_NUMBER_ID")
 WHATSAPP_TEMPLATE_NAME   = os.getenv("WHATSAPP_TEMPLATE_NAME", "dealeron_lead_notification")
+ANIO_VACIO               = "\u200b"  # espacio de ancho cero
 
 # Destinatarios del aviso interno y encendido/apagado de los WhatsApp: pestaña
 # "Avisos" del Sheet Leads-Kommo-Seekop (ver control_avisos.py). La variable
@@ -95,7 +96,10 @@ def get_text_body(msg):
     return body
 
 def extract_field(body, field_name):
-    pattern = rf"^{re.escape(field_name)}\s*:\s*(.+)$"
+    # Solo espacios/tabs alrededor de ":" (no \s, que también come saltos de línea):
+    # con \s, un campo vacío como "Interested Year:" se quedaba con la línea siguiente
+    # ("Interested Make: Nissan").
+    pattern = rf"^[ \t]*{re.escape(field_name)}[ \t]*:[ \t]*(.*)$"
     match = re.search(pattern, body, re.MULTILINE | re.IGNORECASE)
     return match.group(1).strip() if match else ""
 
@@ -272,7 +276,9 @@ def send_whatsapp_to_clients(new_leads):
         nombre = lead.get("Nombre", "").strip() or "Cliente"
         marca = lead.get("MarcaInteres", "").strip() or "N/A"
         modelo = lead.get("ModeloInteres", "").strip() or "N/A"
-        anio = str(lead.get("AnioInteres", "")).strip() or "N/A"
+        # Sin año, va un carácter invisible: Meta no acepta variables vacías y la
+        # plantilla dice "...para el {marca} {modelo} {año}."
+        anio = str(lead.get("AnioInteres", "")).strip() or ANIO_VACIO
         
         parameters = [
             {"type": "text", "text": nombre},
